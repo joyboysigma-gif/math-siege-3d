@@ -251,6 +251,7 @@ async function ensureReadOnlyViewerSession() {
 function recordRosterEntries(entries) {
   for (const item of entries) {
     if (!item || !item.rawDisplayName) continue;
+    if (item.rawDisplayName.startsWith('__')) continue;
     const key = canonicalHeroKey(item.rawDisplayName);
     if (!key) continue;
     if (!globalRosterMap.has(key)) {
@@ -260,6 +261,25 @@ function recordRosterEntries(entries) {
       globalRosterMap.get(key).add(item.playerId);
     }
   }
+}
+
+async function postPlayerScoreToBoard(session, boardId, scoreVal, metadata) {
+  const cleanScore = Math.max(0, Math.round(Number(scoreVal) || 0));
+  const url = `${LB_BASE}/${boardId}/scores/players/${encodeURIComponent(session.userId)}`;
+  const resp = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Authorization': `Bearer ${session.idToken}`,
+      'UnityEnvironment': UGS_ENV
+    },
+    body: JSON.stringify({ score: cleanScore, metadata })
+  });
+  if (!resp.ok) {
+    const errText = await resp.text().catch(() => '');
+    throw new Error(`UGS Leaderboard POST ${boardId} HTTP ${resp.status}: ${errText}`);
+  }
+  return resp.json();
 }
 
 async function fetchSingleBoard(idToken, category, limit = 100) {
@@ -276,17 +296,22 @@ async function fetchSingleBoard(idToken, category, limit = 100) {
   const json = await resp.json();
   const results = Array.isArray(json.results) ? json.results : [];
 
+  const byPlayerId = new Map();
   const parsed = results.map(item => {
     const meta = parseEntryMetadata(item.metadata);
-    const isAutoUnnamed = !meta?.heroName && AUTO_NAME_REGEX.test(item.playerName || '');
-    const displayName = (meta && meta.heroName)
-      ? String(meta.heroName).trim()
-      : stripUgsDiscriminator(item.playerName);
+    const rawMetaName = (meta && meta.heroName) ? String(meta.heroName).trim() : '';
+    const isInternalProbe = rawMetaName.startsWith('__');
+    const isAutoUnnamed = (!rawMetaName && AUTO_NAME_REGEX.test(item.playerName || '')) || isInternalProbe;
+    const displayName = rawMetaName || stripUgsDiscriminator(item.playerName);
+    const roundedScore = Math.round(Number(item.score) || 0);
+    if (item.playerId) {
+      byPlayerId.set(item.playerId, roundedScore);
+    }
     return {
       playerId: item.playerId,
       name: displayName || 'Hero',
       rawDisplayName: isAutoUnnamed ? '' : (displayName || ''),
-      score: Math.round(Number(item.score) || 0),
+      score: roundedScore,
       date: (meta && meta.date) ? String(meta.date) : '',
       isNamedHero: !isAutoUnnamed
     };
@@ -295,29 +320,149 @@ async function fetchSingleBoard(idToken, category, limit = 100) {
   // Register ALL named players (including score=0 reserved names) into the uniqueness roster
   recordRosterEntries(parsed);
 
-  // Only show positive scores (> 0) on the visible Hall of Fame top 10 scoreboard
-  const nonZero = parsed.filter(e => e.score > 0);
+  // Only show positive scores (> 0) and non-internal entries on the visible Hall of Fame top 10 scoreboard
+  const nonZero = parsed.filter(e => e.score > 0 && !e.name.startsWith('__'));
   const namedOnly = nonZero.filter(e => e.isNamedHero);
   const combined = namedOnly.length >= 3
     ? namedOnly
     : [...namedOnly, ...nonZero.filter(e => !e.isNamedHero)];
 
   combined.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
-  return combined.slice(0, 10);
+  return { top: combined.slice(0, 10), byPlayerId };
 }
 
-export async function fetchGlobalLeaderboards() {
+function mergeOwnedLocalScores(cloudTop, localList, sessions) {
+  const merged = [...cloudTop];
+  for (const loc of (localList || [])) {
+    if (!loc || !loc.name || !(loc.score > 0) || loc.name.startsWith('__')) continue;
+    const stored = sessions[normalizeProfileKey(loc.name)];
+    if (!stored || !stored.userId) continue;
+    const existingIdx = merged.findIndex(
+      e => (e.playerId && e.playerId === stored.userId) || canonicalHeroKey(e.name) === canonicalHeroKey(loc.name)
+    );
+    if (existingIdx >= 0) {
+      if (loc.score > merged[existingIdx].score) {
+        merged[existingIdx] = {
+          ...merged[existingIdx],
+          name: loc.name,
+          score: loc.score,
+          date: loc.date || merged[existingIdx].date
+        };
+      }
+    } else {
+      merged.push({
+        playerId: stored.userId,
+        name: loc.name,
+        score: loc.score,
+        date: loc.date || 'Global',
+        isNamedHero: true
+      });
+    }
+  }
+  merged.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
+  return merged.slice(0, 10);
+}
+
+let isBackfillingLocalScores = false;
+
+async function backfillUnsyncedLocalScores(wavesBoard, killsBoard, mathBoard) {
+  if (isBackfillingLocalScores) return false;
+  const local = readLocalLeaderboards();
+  const sessions = readStoredSessions();
+
+  const heroMap = new Map();
+  const collect = (arr, field) => {
+    for (const item of (arr || [])) {
+      if (!item || !item.name || item.name.startsWith('__')) continue;
+      const pKey = normalizeProfileKey(item.name);
+      const savedSess = sessions[pKey];
+      if (!savedSess || !savedSess.userId) continue;
+      if (!heroMap.has(pKey)) {
+        heroMap.set(pKey, {
+          name: item.name.trim(),
+          userId: savedSess.userId,
+          date: item.date || new Date().toLocaleDateString(undefined, { month: 'short', day: 'numeric' }),
+          waves: 0,
+          kills: 0,
+          math: 0
+        });
+      }
+      const rec = heroMap.get(pKey);
+      rec[field] = Math.max(rec[field], Math.round(Number(item.score) || 0));
+      if (item.date) rec.date = item.date;
+    }
+  };
+
+  collect(local.waves, 'waves');
+  collect(local.kills, 'kills');
+  collect(local.math, 'math');
+
+  if (heroMap.size === 0) return false;
+
+  isBackfillingLocalScores = true;
+  let uploadedAny = false;
+  try {
+    for (const rec of heroMap.values()) {
+      const cloudW = wavesBoard.byPlayerId.get(rec.userId) ?? -1;
+      const cloudK = killsBoard.byPlayerId.get(rec.userId) ?? -1;
+      const cloudM = mathBoard.byPlayerId.get(rec.userId) ?? -1;
+
+      const needsW = rec.waves > 0 && rec.waves > cloudW;
+      const needsK = rec.kills > 0 && rec.kills > cloudK;
+      const needsM = rec.math > 0 && rec.math > cloudM;
+
+      if (!needsW && !needsK && !needsM) continue;
+
+      const playerSession = await ensureCloudSession(rec.name);
+      const metadata = { heroName: rec.name, date: rec.date };
+      const tasks = [];
+      if (needsW) tasks.push(postPlayerScoreToBoard(playerSession, BOARD_IDS.waves, rec.waves, metadata));
+      if (needsK) tasks.push(postPlayerScoreToBoard(playerSession, BOARD_IDS.kills, rec.kills, metadata));
+      if (needsM) tasks.push(postPlayerScoreToBoard(playerSession, BOARD_IDS.math, rec.math, metadata));
+      await Promise.all(tasks);
+      uploadedAny = true;
+    }
+  } catch (err) {
+    console.warn('[CloudLeaderboard] Local score backfill warning:', err.message);
+  } finally {
+    isBackfillingLocalScores = false;
+  }
+  return uploadedAny;
+}
+
+export async function fetchGlobalLeaderboards({ skipBackfill = false } = {}) {
   try {
     const session = await ensureReadOnlyViewerSession();
-    const freshRoster = new Map();
-    globalRosterMap = freshRoster;
-    const [waves, kills, math] = await Promise.all([
+    globalRosterMap = new Map();
+    let [wavesRes, killsRes, mathRes] = await Promise.all([
       fetchSingleBoard(session.idToken, 'waves', 100),
       fetchSingleBoard(session.idToken, 'kills', 100),
       fetchSingleBoard(session.idToken, 'math', 100)
     ]);
+
+    // Automatically upload any locally-saved scores from earlier runs (such as "The King")
+    // that haven't synced to the cloud yet!
+    if (!skipBackfill) {
+      const didSync = await backfillUnsyncedLocalScores(wavesRes, killsRes, mathRes);
+      if (didSync) {
+        globalRosterMap = new Map();
+        [wavesRes, killsRes, mathRes] = await Promise.all([
+          fetchSingleBoard(session.idToken, 'waves', 100),
+          fetchSingleBoard(session.idToken, 'kills', 100),
+          fetchSingleBoard(session.idToken, 'math', 100)
+        ]);
+      }
+    }
+
     globalRosterFetchedAt = Date.now();
-    return { online: true, waves, kills, math };
+    const local = readLocalLeaderboards();
+    const sessions = readStoredSessions();
+    return {
+      online: true,
+      waves: mergeOwnedLocalScores(wavesRes.top, local.waves, sessions),
+      kills: mergeOwnedLocalScores(killsRes.top, local.kills, sessions),
+      math: mergeOwnedLocalScores(mathRes.top, local.math, sessions)
+    };
   } catch (err) {
     console.warn('[CloudLeaderboard] Offline fallback active:', err.message);
     const local = readLocalLeaderboards();
@@ -420,17 +565,10 @@ export async function claimHeroName(heroName) {
     // Reserve the name immediately on UGS waves_score (score 0) if brand new so nobody else can take it mid-wave
     if (!check.ownedByMe) {
       const dateStr = new Date().toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-      await fetch(`${LB_BASE}/${BOARD_IDS.waves}/scores`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${session.idToken}`,
-          'UnityEnvironment': UGS_ENV
-        },
-        body: JSON.stringify({
-          score: 0,
-          metadata: { heroName: cleanName, date: dateStr, claimed: true }
-        })
+      await postPlayerScoreToBoard(session, BOARD_IDS.waves, 0, {
+        heroName: cleanName,
+        date: dateStr,
+        claimed: true
       });
     }
     return { ...check, ownedByMe: true, userId: session.userId };
@@ -450,25 +588,13 @@ export async function submitGlobalScores(playerName, waves, kills, math) {
 
   try {
     const session = await ensureCloudSession(cleanName);
-    const postScore = async (boardId, scoreVal) => {
-      await fetch(`${LB_BASE}/${boardId}/scores`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${session.idToken}`,
-          'UnityEnvironment': UGS_ENV
-        },
-        body: JSON.stringify({ score: Math.max(0, Math.round(scoreVal)), metadata })
-      });
-    };
-
     await Promise.all([
-      postScore(BOARD_IDS.waves, waves),
-      postScore(BOARD_IDS.kills, kills),
-      postScore(BOARD_IDS.math, math)
+      postPlayerScoreToBoard(session, BOARD_IDS.waves, waves, metadata),
+      postPlayerScoreToBoard(session, BOARD_IDS.kills, kills, metadata),
+      postPlayerScoreToBoard(session, BOARD_IDS.math, math, metadata)
     ]);
 
-    return await fetchGlobalLeaderboards(cleanName);
+    return await fetchGlobalLeaderboards({ skipBackfill: true });
   } catch (err) {
     console.warn('[CloudLeaderboard] Score submit queued locally:', err.message);
     const local = readLocalLeaderboards();
