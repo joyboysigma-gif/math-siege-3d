@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>Math Siege 3D — Zombie Tower Defense</title>
+  <link rel="icon" type="image/png" href="app_icon.png">
+  <!-- Google Fonts -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@400;500;700&family=Orbitron:wght@600;800;900&display=swap" rel="stylesheet">
+  <!-- Ionicons for Icons -->
+  <script type="module" src="https://unpkg.com/ionicons@5.5.2/dist/ionicons/ionicons.esm.js"></script>
+  <script nomodule src="https://unpkg.com/ionicons@5.5.2/dist/ionicons/ionicons.js"></script>
+  <!-- Main Stylesheet -->
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <!-- 3D Render Canvas -->
+  <canvas id="gameCanvas"></canvas>
+
+  <!-- World-Projected Enemy Health Bars Layer -->
+  <div id="enemyBarsLayer" class="enemy-bars-layer"></div>
+
+  <!-- Aiming / FPS Reticle Crosshair -->
+  <div id="fpsCrosshair" class="fps-crosshair">+</div>
+
+  <!-- START / TITLE SCREEN -->
+  <div id="startScreen" class="overlay-screen active">
+    <div class="screen-layout">
+      <!-- Main Start Panel -->
+      <div class="screen-main-panel glass-card">
+        <h1 class="game-title">MATH SIEGE 3D</h1>
+        <p class="game-subtitle">Math-Powered Zombie Tower Defense · Day/Night · Seasons · Cyber Dimension</p>
+
+        <div class="rules-box">
+          <h3><ion-icon name="information-circle-outline"></ion-icon> Mission Briefing &amp; Controls</h3>
+          <ul>
+            <li><strong>Move</strong>: <strong>WASD</strong> / Arrow Keys (or Left Virtual Joystick on touch).</li>
+            <li><strong>Aim &amp; Shoot</strong>: Aim with Mouse + hold <strong>Left-Click / SPACE</strong> (or Twin-Stick Right FIRE Pad).</li>
+            <li><strong>Jump</strong>: Press <strong>SHIFT</strong> (or tap Cyan <strong>JUMP</strong> button).</li>
+            <li><strong>Switch Weapons</strong>: Keys <strong>1–9</strong> / <strong>Q</strong>, or click unlocked weapon slots on HUD.</li>
+            <li><strong>Tactical Shops</strong>: Enter any glowing shop ring and press <strong>[ E ]</strong> (or tap banner) to stake 1 Math Token &amp; solve 5 equations!</li>
+            <li><strong>Camera &amp; Pause</strong>: Press <strong>[ V ]</strong> to cycle views · Press <strong>[ P ]</strong> or <strong>[ ESC ]</strong> to pause.</li>
+          </ul>
+        </div>
+
+        <!-- Player Name Input -->
+        <div class="name-input-container">
+          <label for="playerNameInput" class="name-input-label">Enter Commander Name:</label>
+          <input type="text" id="playerNameInput" placeholder="Enter name..." maxlength="16" value="Hero" class="name-input-field">
+        </div>
+
+        <div class="start-actions-stack">
+          <button id="continueGameBtn" type="button" class="btn btn-continue btn-large" style="display: none;">
+            <span id="continueGameLabel">CONTINUE WAVE 1</span>
+            <ion-icon name="play-forward-outline"></ion-icon>
+          </button>
+
+          <button id="startGameBtn" type="button" class="btn btn-primary btn-large glow-btn">
+            <span>NEW MISSION</span>
+            <ion-icon name="shield-checkmark-outline"></ion-icon>
+          </button>
+        </div>
+      </div>
+
+      <!-- Start Leaderboard Panel -->
+      <div class="screen-side-panel glass-card">
+        <div class="leaderboard-header-row">
+          <h2 class="leaderboard-title"><ion-icon name="trophy-outline"></ion-icon> HALL OF FAME</h2>
+          <div class="lb-meta-controls">
+            <span id="lbCloudBadgeStart" class="cloud-status-pill">🌐 SYNCING...</span>
+            <button id="refreshLbStartBtn" type="button" class="lb-refresh-btn" title="Refresh Global Leaderboard">↻</button>
+          </div>
+        </div>
+        <div class="leaderboard-tabs">
+          <button class="tab-btn active" data-tab="waves">Waves</button>
+          <button class="tab-btn" data-tab="kills">Zombies</button>
+          <button class="tab-btn" data-tab="math">Math</button>
+        </div>
+        <div class="leaderboard-body">
+          <div id="startLeaderboardList" class="leaderboard-list"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- HUD (HEADS-UP DISPLAY) -->
+  <div id="hud" class="hud-container">
+    <!-- Castle Health Card (Properly closed!) -->
+    <div class="hud-card glass-card top-left">
+      <div class="hud-label"><ion-icon name="shield-half-outline"></ion-icon> CASTLE FORTRESS</div>
+      <div class="health-bar-container">
+        <div id="castleHealthBar" class="health-bar" style="width: 100%;"></div>
+        <div id="castleHealthText" class="health-text">100 / 100 HP</div>
+      </div>
+      <div class="kill-progress-row">
+        <span>Next Math Token:</span>
+        <span id="killTokenProgress" class="text-cyan">0 / 5 Kills</span>
+      </div>
+    </div>
+
+    <!-- Boss Health Bar -->
+    <div id="bossHealthContainer" class="boss-health-container">
+      <div class="boss-name"><ion-icon name="skull-outline"></ion-icon> MUTANT BOSS OVERLORD</div>
+      <div class="boss-bar-outer">
+        <div id="bossHealthBar" class="boss-bar-inner" style="width: 100%;"></div>
+      </div>
+      <div id="bossHealthText" class="boss-health-text">100%</div>
+    </div>
+
+    <!-- Wave & Stats Card -->
+    <div class="hud-card glass-card top-right">
+      <div class="wave-display">
+        <span class="label">WAVE</span>
+        <span id="waveNumber" class="value">1</span>
+      </div>
+      <div class="hud-divider"></div>
+      <div class="stats-grid">
+        <div class="stat-item">
+          <span class="stat-label">Hostiles</span>
+          <span id="zombieCount" class="stat-value text-red">0</span>
+        </div>
+        <div class="stat-item">
+          <span class="stat-label">Kills</span>
+          <span id="killCount" class="stat-value">0</span>
+        </div>
+        <div class="stat-item">
+          <span class="stat-label">Tokens</span>
+          <span id="tokenCount" class="stat-value text-green">3</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Active Weapon, Ammo & Quick-Switch Hotbar Card -->
+    <div class="hud-card glass-card bottom-left">
+      <div class="weapon-info">
+        <div class="weapon-name-row">
+          <ion-icon name="flash-outline"></ion-icon>
+          <span id="equippedWeapon" class="weapon-name">Pistol</span>
+        </div>
+        <div class="ammo-row">
+          <span id="ammoCount" class="ammo-val">100</span>
+          <span class="ammo-slash">/</span>
+          <span id="ammoType" class="ammo-type-label">Standard Bullets</span>
+        </div>
+        <div id="weaponHotbar" class="weapon-hotbar"></div>
+      </div>
+    </div>
+
+    <!-- Atmosphere + Live FPS Display -->
+    <div id="atmosphereDisplay" class="atmosphere-display glass-card">
+      <span id="atmosphereText">☀ SUMMER · Day</span>
+      <span class="fps-sep">·</span>
+      <span id="fpsCounter" class="fps-badge">60 FPS</span>
+    </div>
+
+    <!-- Shop / Loot Proximity Indicator -->
+    <div id="proximityIndicator" class="proximity-indicator glass-card">
+      <span class="key-cap">E</span>
+      <span class="text">Open <span id="nearbyShopName">Shop</span></span>
+    </div>
+
+    <div class="hud-controls-hint glass-card">
+      <span><strong>WASD</strong>: Move</span> ·
+      <span><strong>L-Click/Space</strong>: Fire</span> ·
+      <span><strong>Shift</strong>: Jump</span> ·
+      <span><strong>1-9 / Q</strong>: Gun</span> ·
+      <span><strong>V</strong>: Cam</span> ·
+      <span><strong>P</strong>: Pause</span>
+    </div>
+
+    <button id="startWaveBtn" class="start-wave-btn btn btn-primary glow-btn">
+      <ion-icon name="skull-outline"></ion-icon> START WAVE 1
+    </button>
+
+    <div class="camera-controls glass-card">
+      <span class="cam-label">CAM [V]</span>
+      <button class="cam-btn active" data-cam="iso" title="Isometric view">Iso</button>
+      <button class="cam-btn" data-cam="top" title="Top-down view">Top</button>
+      <button class="cam-btn" data-cam="wide" title="Wide battlefield view">Wide</button>
+      <button class="cam-btn" data-cam="hero" title="Follow player">Follow</button>
+      <button class="cam-btn" data-cam="fps" title="First-person view">FPS</button>
+      <span class="cam-label" style="margin-left: 8px;">SYS</span>
+      <button id="musicToggleBtn" class="cam-btn" title="Toggle music [M]">
+        <ion-icon name="volume-medium-outline" style="vertical-align: middle;"></ion-icon> MUSIC
+      </button>
+      <button id="touchToggleBtn" class="cam-btn" title="Toggle on-screen touch controls">TOUCH</button>
+      <button id="pauseGameBtn" class="cam-btn pause-pill" title="Pause game [P]">PAUSE</button>
+    </div>
+
+    <!-- Virtual Touch Controls (Auto-shown on touch devices or when TOUCH is toggled) -->
+    <div id="touchControls" class="touch-controls">
+      <div id="moveJoystickZone" class="touch-joystick left-stick">
+        <div id="moveJoystickKnob" class="touch-knob"></div>
+        <span class="stick-hint">MOVE</span>
+      </div>
+      <div class="touch-right-cluster">
+        <button id="touchJumpBtn" type="button" class="touch-action-btn jump-btn">JUMP</button>
+        <div id="fireJoystickZone" class="touch-joystick right-stick">
+          <div id="fireJoystickKnob" class="touch-knob fire-knob"></div>
+          <span class="stick-hint">FIRE / AIM</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- PAUSE MENU MODAL -->
+  <div id="pauseModal" class="modal-overlay">
+    <div class="math-modal-content glass-card" style="max-width: 420px;">
+      <div class="math-header">
+        <h2><ion-icon name="pause-circle-outline"></ion-icon> GAME PAUSED</h2>
+      </div>
+      <div style="display: flex; flex-direction: column; gap: 14px;">
+        <button id="resumeGameBtn" type="button" class="btn btn-primary glow-btn">RESUME MISSION</button>
+        <button id="pauseRestartBtn" type="button" class="btn btn-secondary glow-btn-red">RESTART MISSION</button>
+        <button id="pauseMainMenuBtn" type="button" class="btn btn-outline">MAIN MENU</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- SHOP MENU MODAL -->
+  <div id="shopModal" class="modal-overlay">
+    <div class="modal-content glass-card">
+      <div class="modal-header">
+        <h2 id="shopTitle"><ion-icon name="cart-outline"></ion-icon> Ammo Depot</h2>
+        <button id="closeShopBtn" class="close-btn"><ion-icon name="close-outline"></ion-icon></button>
+      </div>
+
+      <!-- Math Subject Selection -->
+      <div class="operator-selector-container">
+        <h3>Choose Math Operation:</h3>
+        <div class="operator-buttons">
+          <button class="op-btn active" data-op="add">
+            <span class="op-symbol">+</span>
+            <span class="op-name">Addition</span>
+          </button>
+          <button class="op-btn" data-op="subtract">
+            <span class="op-symbol">−</span>
+            <span class="op-name">Subtraction</span>
+          </button>
+          <button class="op-btn" data-op="multiply">
+            <span class="op-symbol">×</span>
+            <span class="op-name">Multiplication</span>
+          </button>
+          <button class="op-btn" data-op="divide">
+            <span class="op-symbol">÷</span>
+            <span class="op-name">Division</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Shop Items List -->
+      <div class="shop-inventory-section">
+        <h3>Select Upgrade (Stakes 1 Math Token · 5 Equations):</h3>
+        <div id="shopItemsGrid" class="items-grid"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MATH CHALLENGE MODAL -->
+  <div id="mathModal" class="modal-overlay">
+    <div class="math-modal-content glass-card">
+      <div class="math-header">
+        <h2><ion-icon name="bulb-outline"></ion-icon> CHALLENGE IN PROGRESS</h2>
+        <div id="mathTimer" class="math-timer-bar"></div>
+      </div>
+
+      <div class="math-question-body">
+        <p class="math-item-desc">Unlocking: <span id="mathPendingItemName" class="text-cyan">Piercing Rounds</span></p>
+        <p id="mathProgress" class="math-progress-text">Question 1 of 5</p>
+        <div id="mathEquation" class="equation-display">12 + 15 = ?</div>
+        <form id="mathForm" autocomplete="off">
+          <input type="number" id="mathAnswerInput" placeholder="Enter Answer" required>
+
+          <!-- On-screen numeric keypad for controllers and tablets -->
+          <div class="math-keypad-container">
+            <div class="keypad-grid">
+              <button type="button" class="keypad-btn" data-val="1">1</button>
+              <button type="button" class="keypad-btn" data-val="2">2</button>
+              <button type="button" class="keypad-btn" data-val="3">3</button>
+              <button type="button" class="keypad-btn" data-val="4">4</button>
+              <button type="button" class="keypad-btn" data-val="5">5</button>
+              <button type="button" class="keypad-btn" data-val="6">6</button>
+              <button type="button" class="keypad-btn" data-val="7">7</button>
+              <button type="button" class="keypad-btn" data-val="8">8</button>
+              <button type="button" class="keypad-btn" data-val="9">9</button>
+              <button type="button" class="keypad-btn btn-clear" data-val="C">C</button>
+              <button type="button" class="keypad-btn" data-val="0">0</button>
+              <button type="button" class="keypad-btn btn-backspace" data-val="back">⌫</button>
+            </div>
+          </div>
+
+          <div style="display: flex; gap: 10px;">
+            <button type="button" id="cancelMathBtn" class="btn btn-outline" style="flex: 0.7; padding: 12px;">CANCEL</button>
+            <button type="submit" class="btn btn-primary glow-btn" style="flex: 1.3; padding: 12px;">SUBMIT</button>
+          </div>
+        </form>
+      </div>
+
+      <!-- Challenge Feedback Area -->
+      <div id="mathFeedback" class="math-feedback">
+        <div class="feedback-icon"></div>
+        <div class="feedback-text"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- WAVE SKIP MODAL (CHEAT CODE) -->
+  <div id="waveSkipModal" class="modal-overlay">
+    <div class="math-modal-content glass-card" style="max-width: 380px;">
+      <div class="math-header">
+        <h2><ion-icon name="code-working-outline"></ion-icon> WAVE SKIP PROTOCOL</h2>
+      </div>
+
+      <div class="math-question-body">
+        <p class="math-item-desc" style="color: var(--yellow);">ENTER DESTINATION WAVE NUMBER</p>
+        <form id="waveSkipForm" autocomplete="off">
+          <input type="number" id="waveSkipInput" min="1" max="999" placeholder="Wave (e.g. 5)" required style="font-size: 2rem; width: 80%; padding: 10px; margin-bottom: 15px; text-align: center; background: rgba(0,0,0,0.4); border: 1px solid var(--border-color); border-radius: 8px; color: #fff; outline: none;">
+          <div style="display: flex; gap: 10px; justify-content: center;">
+            <button type="button" id="closeWaveSkipBtn" class="btn btn-secondary glow-btn-red" style="padding: 10px 20px;">CANCEL</button>
+            <button type="submit" class="btn btn-primary glow-btn" style="padding: 10px 20px;">WARP</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- GAME OVER SCREEN -->
+  <div id="gameOverScreen" class="overlay-screen">
+    <div class="screen-layout">
+      <!-- Main Game Over Panel -->
+      <div class="screen-main-panel glass-card">
+        <h1 class="game-title text-red">DEFENSE BREACHED</h1>
+        <p class="game-subtitle">The castle has fallen to the zombie horde.</p>
+
+        <div class="stats-summary">
+          <h3>Mission Report</h3>
+          <div class="summary-grid">
+            <div class="summary-item">
+              <span class="summary-label">Waves Survived</span>
+              <span id="finalWaves" class="summary-value text-cyan">0</span>
+            </div>
+            <div class="summary-item">
+              <span class="summary-label">Zombies Defeated</span>
+              <span id="finalKills" class="summary-value text-red">0</span>
+            </div>
+            <div class="summary-item">
+              <span class="summary-label">Math Solved</span>
+              <span id="finalMathSuccess" class="summary-value text-green">0</span>
+            </div>
+          </div>
+        </div>
+
+        <div style="display: flex; gap: 12px; margin-top: auto;">
+          <button id="restartGameBtn" class="btn btn-secondary btn-large glow-btn-red" style="flex: 1.4;">
+            <span>PLAY AGAIN</span>
+            <ion-icon name="refresh-outline"></ion-icon>
+          </button>
+          <button id="gameOverMenuBtn" class="btn btn-outline" style="flex: 0.8;">
+            <span>MENU</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Game Over Leaderboard Panel -->
+      <div class="screen-side-panel glass-card">
+        <div class="leaderboard-header-row">
+          <h2 class="leaderboard-title"><ion-icon name="trophy-outline"></ion-icon> HALL OF FAME</h2>
+          <div class="lb-meta-controls">
+            <span id="lbCloudBadgeEnd" class="cloud-status-pill">🌐 SYNCING...</span>
+            <button id="refreshLbEndBtn" type="button" class="lb-refresh-btn" title="Refresh Global Leaderboard">↻</button>
+          </div>
+        </div>
+        <div class="leaderboard-tabs">
+          <button class="tab-btn active" data-tab="waves">Waves</button>
+          <button class="tab-btn" data-tab="kills">Zombies</button>
+          <button class="tab-btn" data-tab="math">Math</button>
+        </div>
+        <div class="leaderboard-body">
+          <div id="gameOverLeaderboardList" class="leaderboard-list"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Importing Game Logic Script as ES Module -->
+  <script type="module" src="game.js"></script>
+</body>
+</html>
