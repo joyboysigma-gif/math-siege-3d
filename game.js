@@ -1,11 +1,11 @@
 import * as THREE from 'https://unpkg.com/three@0.128.0/build/three.module.js';
-import { generateQuestion } from './math.js';
+import { generateQuestion } from './math.js?v=3';
 import {
   getLastHeroName, setLastHeroName, getStoredHeroUserId,
   fetchGlobalLeaderboards, submitGlobalScores,
   checkHeroNameAvailability, claimHeroName,
   getLocalSavedRun, savePlayerRunProgress, syncCloudSavedRun, clearPlayerRunProgress
-} from './cloud.js';
+} from './cloud.js?v=3';
 import {
   createVisualEnvironment, updateVisualEnvironment, createEnhancedFloor,
   scatterEnvironmentProps, registerEnvProps, createEnhancedBoundaries, createEnhancedCastle,
@@ -15,7 +15,7 @@ import {
   createDefenseMesh, spawnMuzzleFlash, updateCastleFlag, create3DLeaderboardSign,
   createDimensionPortal, createNuclearBombMesh, drawPortalSignCanvas,
   createLootBagMesh
-} from './visuals.js';
+} from './visuals.js?v=3';
 
 // --- GAME STATE ---
 const state = {
