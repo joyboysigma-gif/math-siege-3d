@@ -360,7 +360,24 @@ const WEAPON_ORDER = [
   { key: 'railgun', short: '8:RLG' },
   { key: 'disintegrator', short: '9:QNT' }
 ];
-const keys = { w: false, a: false, s: false, d: false, space: false, shift: false, n: false, b: false, l: false, v: false, u: false };
+const keys = {
+  w: false, a: false, s: false, d: false,
+  keyW: false, keyA: false, keyS: false, keyD: false,
+  arrowUp: false, arrowDown: false, arrowLeft: false, arrowRight: false,
+  space: false, shift: false, n: false, b: false, l: false, v: false, u: false
+};
+let fpsMouseDeltaX = 0;
+let lastInputDevice = 'mouse'; // 'mouse' | 'gamepad' | 'touch'
+
+const gamepadState = {
+  moveX: 0,
+  moveUp: 0,
+  aimX: 0,
+  aimUp: 0,
+  firing: false
+};
+const gamepadCalibration = new Map();
+
 const mouse = new THREE.Vector2();
 const raycaster = new THREE.Raycaster();
 const floorPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
@@ -372,9 +389,9 @@ const CASTLE_Z = 0;
 const CASTLE_RADIUS = 4.5;
 
 const CAMERA_MODES = {
-  iso:    { label: 'Iso',    position: new THREE.Vector3(40, 38, 30),  lookAt: new THREE.Vector3(10, 2, 0), follow: false },
-  top:    { label: 'Top',    position: new THREE.Vector3(10, 52, 0),   lookAt: new THREE.Vector3(10, 0, 0), follow: false },
-  wide:   { label: 'Wide',   position: new THREE.Vector3(10, 28, 48),    lookAt: new THREE.Vector3(10, 0, 0), follow: false },
+  iso:    { label: 'Iso',    position: new THREE.Vector3(20, 38, 42),   lookAt: new THREE.Vector3(8, 1, 0), follow: false },
+  top:    { label: 'Top',    position: new THREE.Vector3(10, 52, 0.01), lookAt: new THREE.Vector3(10, 0, 0), follow: false },
+  wide:   { label: 'Wide',   position: new THREE.Vector3(10, 28, 48),   lookAt: new THREE.Vector3(10, 0, 0), follow: false },
   hero:   { label: 'Follow', position: new THREE.Vector3(0, 14, 26),    lookAt: null, follow: true, offset: new THREE.Vector3(0, 12, 16) },
   fps:    { label: 'FPS',    position: null,  lookAt: null, follow: true, offset: new THREE.Vector3(0, 1.3, 0.25) }
 };
@@ -1208,6 +1225,15 @@ window.addEventListener('keydown', e => {
     return;
   }
 
+  if (key === 'w') keys.keyW = true;
+  if (key === 'a') keys.keyA = true;
+  if (key === 's') keys.keyS = true;
+  if (key === 'd') keys.keyD = true;
+  if (key === 'arrowup' || key === 'up') keys.arrowUp = true;
+  if (key === 'arrowdown' || key === 'down') keys.arrowDown = true;
+  if (key === 'arrowleft' || key === 'left') keys.arrowLeft = true;
+  if (key === 'arrowright' || key === 'right') keys.arrowRight = true;
+
   if (key === 'w' || key === 'arrowup' || key === 'up') {
     keys.w = true;
     e.preventDefault();
@@ -1306,10 +1332,20 @@ window.addEventListener('keydown', e => {
 window.addEventListener('keyup', e => {
   const key = e.key.toLowerCase();
   keys[key] = false;
-  if (key === 'w' || key === 'arrowup' || key === 'up') keys.w = false;
-  if (key === 'a' || key === 'arrowleft' || key === 'left') keys.a = false;
-  if (key === 's' || key === 'arrowdown' || key === 'down') keys.s = false;
-  if (key === 'd' || key === 'arrowright' || key === 'right') keys.d = false;
+  if (key === 'w') keys.keyW = false;
+  if (key === 'a') keys.keyA = false;
+  if (key === 's') keys.keyS = false;
+  if (key === 'd') keys.keyD = false;
+  if (key === 'arrowup' || key === 'up') keys.arrowUp = false;
+  if (key === 'arrowdown' || key === 'down') keys.arrowDown = false;
+  if (key === 'arrowleft' || key === 'left') keys.arrowLeft = false;
+  if (key === 'arrowright' || key === 'right') keys.arrowRight = false;
+
+  keys.w = Boolean(keys.keyW || keys.arrowUp);
+  keys.s = Boolean(keys.keyS || keys.arrowDown);
+  keys.a = Boolean(keys.keyA || keys.arrowLeft);
+  keys.d = Boolean(keys.keyD || keys.arrowRight);
+
   if (key === ' ' || key === 'spacebar') keys.space = false;
   if (e.key === 'Shift') keys.shift = false;
   if (key === 'n') keys.n = false;
@@ -1321,6 +1357,13 @@ window.addEventListener('keyup', e => {
 
 // Update pointer vector for raycasting and position aiming crosshair
 window.addEventListener('mousemove', e => {
+  const dx = e.movementX || 0;
+  const dy = e.movementY || 0;
+  if (Math.abs(dx) + Math.abs(dy) > 1) {
+    lastInputDevice = 'mouse';
+  }
+  fpsMouseDeltaX += dx;
+
   mouse.x = (e.clientX / window.innerWidth) * 2 - 1;
   mouse.y = -(e.clientY / window.innerHeight) * 2 + 1;
 
@@ -1479,62 +1522,195 @@ function gameLoop(time) {
   renderer.render(scene, camera);
 }
 
-// Gamepad polling helper variables
+// Zero-drift, zero-latching wireless controller polling (NEVER mutates keyboard keys.*)
 let lastGamepadButtonState = {};
+
+function applyRadialDeadzone(rawX, rawY, deadzone = 0.24) {
+  const x = Number.isFinite(rawX) ? rawX : 0;
+  const y = Number.isFinite(rawY) ? rawY : 0;
+  const mag = Math.hypot(x, y);
+  if (mag <= deadzone) {
+    return { x: 0, y: 0, mag: 0 };
+  }
+  const scaled = Math.min(1, (mag - deadzone) / (1 - deadzone));
+  return {
+    x: (x / mag) * scaled,
+    y: (y / mag) * scaled,
+    mag: scaled
+  };
+}
+
+function selectActiveGamepad() {
+  if (!navigator.getGamepads) return null;
+  const list = Array.from(navigator.getGamepads()).filter(
+    g => g && g.connected && g.axes && g.axes.length >= 2 && g.buttons && g.buttons.length >= 4
+  );
+  if (list.length === 0) return null;
+  // Prefer W3C standard-mapped controllers over raw wireless receiver HID sub-devices
+  const standard = list.find(g => g.mapping === 'standard');
+  return standard || list[0];
+}
+
 function pollGamepad() {
-  if (!navigator.getGamepads) return;
-  const gamepads = navigator.getGamepads();
-  const gp = gamepads[0] || gamepads[1] || gamepads[2] || gamepads[3];
+  // Always reset gamepad frame state to 0 every frame so sticks/triggers NEVER latch on!
+  gamepadState.moveX = 0;
+  gamepadState.moveUp = 0;
+  gamepadState.aimX = 0;
+  gamepadState.aimUp = 0;
+  gamepadState.firing = false;
+
+  const gp = selectActiveGamepad();
   if (!gp) return;
 
-  const deadzone = 0.25;
-  const axisX = gp.axes[0]; 
-  const axisY = gp.axes[1]; 
-
-  if (Math.abs(axisX) > deadzone) {
-    keys.a = (axisX < 0);
-    keys.d = (axisX > 0);
-  }
-  if (Math.abs(axisY) > deadzone) {
-    keys.w = (axisY < 0);
-    keys.s = (axisY > 0);
+  const calibKey = `${gp.index}:${gp.id}`;
+  let calib = gamepadCalibration.get(calibKey);
+  if (!calib) {
+    calib = {
+      awake: false,
+      baseAxes: gp.axes.slice(0, 4).map(v => (Number.isFinite(v) ? v : 0))
+    };
+    gamepadCalibration.set(calibKey, calib);
   }
 
-  if (gp.buttons[12]?.pressed) keys.w = true;
-  if (gp.buttons[13]?.pressed) keys.s = true;
-  if (gp.buttons[14]?.pressed) keys.a = true;
-  if (gp.buttons[15]?.pressed) keys.d = true;
+  // Wake-on-input guard: prevents idle wireless dongles or unpressed -1/+1 HID axes from moving the hero untouched
+  if (!calib.awake) {
+    let anyButtonPressed = false;
+    const btnCheckCount = Math.min(16, gp.buttons.length);
+    for (let i = 0; i < btnCheckCount; i++) {
+      // Skip analog triggers (6, 7) on initial wake check in case an uncalibrated HID reports resting pressure
+      if (i === 6 || i === 7) continue;
+      if (gp.buttons[i]?.pressed) {
+        anyButtonPressed = true;
+        break;
+      }
+    }
+    let stickMovedFromRest = false;
+    for (let a = 0; a < Math.min(4, gp.axes.length); a++) {
+      const cur = Number.isFinite(gp.axes[a]) ? gp.axes[a] : 0;
+      const base = calib.baseAxes[a] || 0;
+      if (Math.abs(cur - base) > 0.30) {
+        stickMovedFromRest = true;
+        break;
+      }
+    }
+    if (!anyButtonPressed && !stickMovedFromRest) {
+      return;
+    }
+    calib.awake = true;
+  }
 
-  if (gp.buttons[0]?.pressed) {
-    if (!lastGamepadButtonState[0] && state.player && state.player.position.y <= state.groundY + 0.05) {
+  // Left Stick: axes[0] (Left=-1, Right=+1), axes[1] (Up/Forward=-1, Down/Back=+1)
+  const leftStick = applyRadialDeadzone(gp.axes[0], gp.axes[1], 0.24);
+  let moveX = leftStick.x;
+  let moveUp = -leftStick.y; // Pushing stick forward (-Y) => +1 screen-up / forward
+
+  // D-Pad overrides/adds crisp cardinal input
+  if (gp.buttons[12]?.pressed) moveUp = 1;
+  if (gp.buttons[13]?.pressed) moveUp = -1;
+  if (gp.buttons[14]?.pressed) moveX = -1;
+  if (gp.buttons[15]?.pressed) moveX = 1;
+
+  const moveLen = Math.hypot(moveX, moveUp);
+  if (moveLen > 1) {
+    moveX /= moveLen;
+    moveUp /= moveLen;
+  }
+  gamepadState.moveX = moveX;
+  gamepadState.moveUp = moveUp;
+
+  // Right Stick (standard mapping axes[2], axes[3]) for 360° aiming / FPS look
+  if (gp.axes.length >= 4 && (gp.mapping === 'standard' || gp.axes.length === 4)) {
+    const rightStick = applyRadialDeadzone(gp.axes[2], gp.axes[3], 0.24);
+    gamepadState.aimX = rightStick.x;
+    gamepadState.aimUp = -rightStick.y;
+  }
+
+  // Triggers / Action buttons
+  const rtVal = gp.buttons[7]?.value ?? (gp.buttons[7]?.pressed ? 1 : 0);
+  const rbPressed = Boolean(gp.buttons[5]?.pressed);
+  const bPressed = Boolean(gp.buttons[1]?.pressed);
+  gamepadState.firing = (rtVal > 0.35) || rbPressed || bPressed;
+
+  if (moveLen > 0.05 || Math.hypot(gamepadState.aimX, gamepadState.aimUp) > 0.05 || gamepadState.firing) {
+    lastInputDevice = 'gamepad';
+  }
+
+  if (state.started && !state.gameOver) {
+    // A / Cross (0) or LB (4) -> Jump
+    const jumpPressed = Boolean(gp.buttons[0]?.pressed || gp.buttons[4]?.pressed);
+    const prevJump = Boolean(lastGamepadButtonState[0] || lastGamepadButtonState[4]);
+    if (jumpPressed && !prevJump && !state.paused && state.player && state.player.position.y <= state.groundY + 0.05) {
       state.playerYVelocity = state.jumpForce;
       playSound('jump');
     }
-  }
 
-  if (gp.buttons[2]?.pressed && !lastGamepadButtonState[2]) {
-    if (state.activeLootBag) {
-      openLootBag(state.activeLootBag);
-    } else if (state.activeShopZone && !shopModal.classList.contains('active') && !mathModal.classList.contains('active')) {
-      openShop(state.activeShopZone);
-    } else if (shopModal.classList.contains('active')) {
-      closeShop();
+    // X / Square (2) -> Interact (Shop / Loot Bag / Deploy Defense)
+    if (gp.buttons[2]?.pressed && !lastGamepadButtonState[2]) {
+      if (state.placingDefense && state.hologramValid) {
+        deployPlacedDefense();
+      } else if (state.activeLootBag) {
+        openLootBag(state.activeLootBag);
+      } else if (state.activeShopZone && !shopModal.classList.contains('active') && !mathModal.classList.contains('active')) {
+        openShop(state.activeShopZone);
+      } else if (shopModal.classList.contains('active')) {
+        closeShop();
+      }
+    }
+
+    // Y / Triangle (3) -> Switch Weapon
+    if (gp.buttons[3]?.pressed && !lastGamepadButtonState[3] && !state.paused) {
+      cycleUnlockedWeapon();
+    }
+
+    // Select / Back (8) -> Cycle Camera Mode
+    if (gp.buttons[8]?.pressed && !lastGamepadButtonState[8] && !state.paused) {
+      const camOrder = ['iso', 'top', 'wide', 'hero', 'fps'];
+      const nextCam = camOrder[(camOrder.indexOf(activeCameraMode) + 1) % camOrder.length];
+      applyCameraMode(nextCam, true);
+    }
+
+    // Start / Options (9) -> Pause Menu
+    if (gp.buttons[9]?.pressed && !lastGamepadButtonState[9]) {
+      if (shopModal.classList.contains('active')) closeShop();
+      else if (mathModal.classList.contains('active')) closeMathChallenge();
+      else togglePauseMenu();
     }
   }
 
-  if (gp.buttons[7]?.pressed || gp.buttons[1]?.pressed) {
-    keys.space = true;
-  }
-
+  const nextButtons = {};
   for (let i = 0; i < gp.buttons.length; i++) {
-    lastGamepadButtonState[i] = gp.buttons[i].pressed;
+    nextButtons[i] = Boolean(gp.buttons[i]?.pressed);
   }
+  lastGamepadButtonState = nextButtons;
 }
 
 const _rayIntersectTmp = new THREE.Vector3();
 const _camFwdTmp = new THREE.Vector3();
 const _camRightTmp = new THREE.Vector3();
 const _moveDirTmp = new THREE.Vector3();
+
+/**
+ * Extracts exact Screen-Right and Screen-Up/Forward unit vectors on the horizontal XZ ground plane
+ * directly from camera.matrixWorld. Works identically with zero singularity in Iso, Top, Wide, Follow, and FPS!
+ */
+function getCameraGroundAxes(outRight, outUp) {
+  if (!camera) {
+    outRight.set(1, 0, 0);
+    outUp.set(0, 0, -1);
+    return;
+  }
+  camera.updateMatrixWorld();
+  const e = camera.matrixWorld.elements;
+  // Column 0 of matrixWorld is always exact Screen-Right in world space
+  outRight.set(e[0], 0, e[2]);
+  if (outRight.lengthSq() < 0.0001) {
+    outRight.set(1, 0, 0);
+  } else {
+    outRight.normalize();
+  }
+  // Perpendicular horizontal vector pointing strictly UP / FORWARD into the screen
+  outUp.set(outRight.z, 0, -outRight.x).normalize();
+}
 
 function updateEngine(dt) {
   // Live smoothed FPS monitor
@@ -1579,32 +1755,37 @@ function updateEngine(dt) {
     }
   }
 
-  // 1. Aiming (Mouse, FPS, or Mobile Twin-Stick / Smart Auto-Aim)
+  // 1. Aiming (Mouse, FPS, Wireless Controller Twin-Stick / Smart Auto-Aim, or Mobile Touch)
   const useTouch = touchState.enabled || touchState.forced;
+  const gpRightMag = Math.hypot(gamepadState.aimX, gamepadState.aimUp);
+
   if (activeCameraMode === 'fps') {
-    const deadzone = 0.02;
-    const rotInput = (useTouch && Math.abs(touchState.aimX) > 0.05) ? touchState.aimX : mouse.x;
-    if (Math.abs(rotInput) > deadzone) {
-      state.player.rotation.y -= rotInput * 0.045 * (dt / 16.6) * state.timeScale;
+    const dtScale = (dt / 16.6) * state.timeScale;
+    let yawTurn = 0;
+    // Smooth turning via Left/Right Arrow keys, Wireless Controller Right Stick, Touch Stick, or active Mouse movement delta (never spins when mouse sits still!)
+    if (keys.arrowLeft) yawTurn += 0.048 * dtScale;
+    if (keys.arrowRight) yawTurn -= 0.048 * dtScale;
+    if (gpRightMag > 0.05) yawTurn -= gamepadState.aimX * 0.055 * dtScale;
+    if (useTouch && Math.abs(touchState.aimX) > 0.05) yawTurn -= touchState.aimX * 0.05 * dtScale;
+    if (Math.abs(fpsMouseDeltaX) > 0.2) {
+      yawTurn -= fpsMouseDeltaX * 0.0032 * state.timeScale;
     }
+    fpsMouseDeltaX = 0;
+    state.player.rotation.y += yawTurn;
+
     const forwardDir = new THREE.Vector3(0, 0, 20).applyAxisAngle(new THREE.Vector3(0, 1, 0), state.player.rotation.y);
     groundRaycastTarget.copy(state.player.position).add(forwardDir);
   } else if (useTouch && (touchState.firing || Math.abs(touchState.aimX) > 0.1 || Math.abs(touchState.aimZ) > 0.1)) {
+    lastInputDevice = 'touch';
+    fpsMouseDeltaX = 0;
+    getCameraGroundAxes(_camRightTmp, _camFwdTmp);
     if (Math.hypot(touchState.aimX, touchState.aimZ) > 0.18) {
-      // Twin-stick manual 360-degree camera-relative aim!
-      camera.getWorldDirection(_camFwdTmp);
-      _camFwdTmp.y = 0;
-      if (_camFwdTmp.lengthSq() < 0.001) _camFwdTmp.set(0, 0, -1);
-      _camFwdTmp.normalize();
-      _camRightTmp.set(-_camFwdTmp.z, 0, _camFwdTmp.x).normalize();
-
       _moveDirTmp.set(0, 0, 0)
         .addScaledVector(_camRightTmp, touchState.aimX)
         .addScaledVector(_camFwdTmp, -touchState.aimZ)
         .normalize();
       groundRaycastTarget.copy(state.player.position).addScaledVector(_moveDirTmp, 14);
     } else {
-      // Tap FIRE without dragging: smart auto-aim nearest zombie!
       const nearest = getClosestZombie(state.player.position, 28);
       if (nearest) {
         groundRaycastTarget.copy(nearest.mesh.position);
@@ -1613,7 +1794,38 @@ function updateEngine(dt) {
         groundRaycastTarget.copy(state.player.position).add(fwd);
       }
     }
+  } else if (lastInputDevice === 'gamepad') {
+    fpsMouseDeltaX = 0;
+    getCameraGroundAxes(_camRightTmp, _camFwdTmp);
+    if (gpRightMag > 0.08) {
+      // Twin-stick manual 360-degree screen-aligned aim
+      _moveDirTmp.set(0, 0, 0)
+        .addScaledVector(_camRightTmp, gamepadState.aimX)
+        .addScaledVector(_camFwdTmp, gamepadState.aimUp)
+        .normalize();
+      groundRaycastTarget.copy(state.player.position).addScaledVector(_moveDirTmp, 15);
+    } else if (gamepadState.firing) {
+      // Smart auto-aim nearest zombie within range when firing without tilting Right Stick
+      const nearest = getClosestZombie(state.player.position, 28);
+      if (nearest) {
+        groundRaycastTarget.copy(nearest.mesh.position);
+      } else if (Math.hypot(gamepadState.moveX, gamepadState.moveUp) > 0.08) {
+        _moveDirTmp.set(0, 0, 0)
+          .addScaledVector(_camRightTmp, gamepadState.moveX)
+          .addScaledVector(_camFwdTmp, gamepadState.moveUp)
+          .normalize();
+        groundRaycastTarget.copy(state.player.position).addScaledVector(_moveDirTmp, 14);
+      }
+    } else if (Math.hypot(gamepadState.moveX, gamepadState.moveUp) > 0.08) {
+      // Face walking direction smoothly when roaming with Left Stick
+      _moveDirTmp.set(0, 0, 0)
+        .addScaledVector(_camRightTmp, gamepadState.moveX)
+        .addScaledVector(_camFwdTmp, gamepadState.moveUp)
+        .normalize();
+      groundRaycastTarget.copy(state.player.position).addScaledVector(_moveDirTmp, 12);
+    }
   } else {
+    fpsMouseDeltaX = 0;
     raycaster.setFromCamera(mouse, camera);
     if (raycaster.ray.intersectPlane(floorPlane, _rayIntersectTmp)) {
       groundRaycastTarget.copy(_rayIntersectTmp);
@@ -1642,8 +1854,8 @@ function updateEngine(dt) {
     }
   }
 
-  // Continuous hold-to-fire for ALL weapons (Space, Left Mouse held on canvas, or Touch FIRE pad!)
-  if (!state.paused && !state.placingDefense && (keys.space || isMouseFireHeld || touchState.firing)) {
+  // Continuous hold-to-fire for ALL weapons (Space, Left Mouse held on canvas, Wireless Controller RT/RB/B, or Touch FIRE pad!)
+  if (!state.paused && !state.placingDefense && (keys.space || isMouseFireHeld || gamepadState.firing || touchState.firing)) {
     attemptFire();
   }
 
@@ -1732,53 +1944,64 @@ function updateAtmosphereHUD(envInfo) {
   el.innerText = `${seasonIcon} ${envInfo.season.toUpperCase()} · ${envInfo.timeLabel}${weatherIcon}`;
 }
 
-// Player positioning, camera-relative movement, boundaries and jumping physics
+// Player positioning, exact screen-true movement across ALL camera modes, boundaries, and jumping physics
 function updatePlayerPhysics(dt) {
   if (!state.player) return;
 
-  let moveX = 0;
-  let moveZ = 0;
+  // Screen-space movement intent: inputRight (+1 = Right, -1 = Left), inputUp (+1 = Up/Forward, -1 = Down/Back)
+  let inputRight = 0;
+  let inputUp = 0;
 
-  if (keys.w) moveZ -= 1;
-  if (keys.s) moveZ += 1;
-  if (keys.a) moveX -= 1;
-  if (keys.d) moveX += 1;
-
-  if (Math.abs(touchState.moveX) > 0.06 || Math.abs(touchState.moveZ) > 0.06) {
-    moveX = touchState.moveX;
-    moveZ = touchState.moveZ;
+  if (activeCameraMode === 'fps') {
+    // In FPS mode: W / Up Arrow moves Forward, S / Down Arrow moves Back, A / D strafes Left / Right (Left/Right Arrows turn view)
+    if (keys.keyW || keys.arrowUp) inputUp += 1;
+    if (keys.keyS || keys.arrowDown) inputUp -= 1;
+    if (keys.keyA) inputRight -= 1;
+    if (keys.keyD) inputRight += 1;
+  } else {
+    // In Iso, Top, Wide, Follow: W / Up Arrow = Screen Up, S / Down Arrow = Screen Down, A / Left Arrow = Screen Left, D / Right Arrow = Screen Right
+    if (keys.w) inputUp += 1;
+    if (keys.s) inputUp -= 1;
+    if (keys.a) inputRight -= 1;
+    if (keys.d) inputRight += 1;
   }
 
-  const inputLen = Math.hypot(moveX, moveZ);
-  const isMoving = inputLen > 0.08;
+  // Layer Wireless Controller analog stick / D-Pad input (with analog speed control!)
+  if (Math.hypot(gamepadState.moveX, gamepadState.moveUp) > 0.05) {
+    inputRight += gamepadState.moveX;
+    inputUp += gamepadState.moveUp;
+  }
+
+  // Layer Touch virtual joystick input
+  if (Math.hypot(touchState.moveX, touchState.moveZ) > 0.06) {
+    inputRight = touchState.moveX;
+    inputUp = -touchState.moveZ;
+  }
+
+  const rawLen = Math.hypot(inputRight, inputUp);
+  const isMoving = rawLen > 0.06;
 
   if (isMoving) {
-    const normX = moveX / Math.max(1, inputLen);
-    const normZ = moveZ / Math.max(1, inputLen);
+    // Preserve smooth analog slow-walk speed (< 1) on controller/touch while capping diagonal speed at 1.0
+    const clampedLen = Math.min(1, rawLen);
+    const normRight = (inputRight / rawLen) * clampedLen;
+    const normUp = (inputUp / rawLen) * clampedLen;
 
+    // Update camera first in FPS so matrixWorld reflects this frame's yaw rotation
     if (activeCameraMode === 'fps') {
-      _moveDirTmp.set(normX, 0, -normZ).normalize();
-      _moveDirTmp.applyAxisAngle(new THREE.Vector3(0, 1, 0), state.player.rotation.y);
-    } else {
-      // Camera-relative movement in Iso, Top, Wide, and Follow views — crisp, intuitive WASD!
-      camera.getWorldDirection(_camFwdTmp);
-      _camFwdTmp.y = 0;
-      if (_camFwdTmp.lengthSq() < 0.0001) {
-        _camFwdTmp.set(-1, 0, 0); // Top-down fallback
-      }
-      _camFwdTmp.normalize();
-      _camRightTmp.set(-_camFwdTmp.z, 0, _camFwdTmp.x).normalize();
-
-      _moveDirTmp.set(0, 0, 0)
-        .addScaledVector(_camRightTmp, normX)
-        .addScaledVector(_camFwdTmp, -normZ);
-      if (_moveDirTmp.lengthSq() > 1) _moveDirTmp.normalize();
+      updateCamera(0);
     }
+
+    // Exact screen-right and screen-up/forward vectors on the floor (works identically in Iso, Top, Wide, Follow, AND FPS!)
+    getCameraGroundAxes(_camRightTmp, _camFwdTmp);
+    _moveDirTmp.set(0, 0, 0)
+      .addScaledVector(_camRightTmp, normRight)
+      .addScaledVector(_camFwdTmp, normUp);
 
     state.player.position.addScaledVector(_moveDirTmp, state.playerSpeed * (dt / 16.6) * state.timeScale);
 
     // On touch when not actively aiming with right stick, face movement direction
-    if ((touchState.enabled || touchState.forced) && !touchState.firing && Math.hypot(touchState.aimX, touchState.aimZ) < 0.1) {
+    if ((touchState.enabled || touchState.forced) && !touchState.firing && Math.hypot(touchState.aimX, touchState.aimZ) < 0.1 && _moveDirTmp.lengthSq() > 0.01) {
       groundRaycastTarget.copy(state.player.position).addScaledVector(_moveDirTmp, 10);
     }
   }
