@@ -47,8 +47,9 @@
 
         <!-- Player Name Input -->
         <div class="name-input-container">
-          <label for="playerNameInput" class="name-input-label">Enter Commander Name:</label>
-          <input type="text" id="playerNameInput" placeholder="Enter name..." maxlength="16" value="Hero" class="name-input-field">
+          <label for="playerNameInput" class="name-input-label">Enter Unique Hero Name:</label>
+          <input type="text" id="playerNameInput" placeholder="Choose a unique name..." maxlength="16" value="" autocomplete="off" class="name-input-field">
+          <div id="heroNameStatus" class="name-status-hint">Enter a unique Hero Name (2–16 characters)</div>
         </div>
 
         <div class="start-actions-stack">

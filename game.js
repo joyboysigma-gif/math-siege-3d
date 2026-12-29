@@ -1,8 +1,9 @@
 import * as THREE from 'https://unpkg.com/three@0.128.0/build/three.module.js';
 import { generateQuestion } from './math.js';
 import {
-  getLastHeroName, setLastHeroName,
+  getLastHeroName, setLastHeroName, getStoredHeroUserId,
   fetchGlobalLeaderboards, submitGlobalScores,
+  checkHeroNameAvailability, claimHeroName,
   getLocalSavedRun, savePlayerRunProgress, syncCloudSavedRun, clearPlayerRunProgress
 } from './cloud.js';
 import {
@@ -435,9 +436,7 @@ function setCloudBadgeState(status) {
 
 async function refreshGlobalLeaderboardData() {
   setCloudBadgeState('syncing');
-  const heroInput = document.getElementById('playerNameInput');
-  const activeHero = (state.playerName || (heroInput && heroInput.value) || getLastHeroName() || 'Hero').trim();
-  const result = await fetchGlobalLeaderboards(activeHero);
+  const result = await fetchGlobalLeaderboards();
   liveLeaderboardsCache = {
     online: result.online,
     loading: false,
@@ -447,6 +446,10 @@ async function refreshGlobalLeaderboardData() {
   };
   setCloudBadgeState(result.online ? 'online' : 'offline');
   renderLeaderboards();
+  const heroInput = document.getElementById('playerNameInput');
+  if (heroInput && (!state.started || state.gameOver)) {
+    validateHeroNameUI(heroInput.value, false);
+  }
 }
 
 async function updateLeaderboards(playerName, waves, kills, math) {
@@ -570,13 +573,75 @@ function restoreRunFromSnapshot(snap) {
 }
 
 let activeCandidateSave = null;
+let heroValidationSeq = 0;
+
+async function validateHeroNameUI(rawName, forceRefresh = false) {
+  const seq = ++heroValidationSeq;
+  const inputEl = document.getElementById('playerNameInput');
+  const statusEl = document.getElementById('heroNameStatus');
+  const startBtn = document.getElementById('startGameBtn');
+  const contBtn = document.getElementById('continueGameBtn');
+
+  const clean = (rawName || '').trim();
+  if (!clean || clean.length < 2) {
+    if (inputEl) inputEl.classList.remove('input-available', 'input-taken');
+    if (statusEl) {
+      statusEl.className = 'name-status-hint';
+      statusEl.textContent = 'Enter a unique Hero Name (2–16 characters)';
+    }
+    if (startBtn) startBtn.classList.add('btn-blocked');
+    if (contBtn) contBtn.style.display = 'none';
+    activeCandidateSave = null;
+    return { available: false, status: 'too_short' };
+  }
+
+  if (statusEl && forceRefresh) {
+    statusEl.className = 'name-status-hint';
+    statusEl.textContent = `Checking "${clean}"...`;
+  }
+
+  const check = await checkHeroNameAvailability(clean, { forceRefresh });
+  if (seq !== heroValidationSeq) return check;
+
+  if (inputEl) {
+    inputEl.classList.toggle('input-available', check.available);
+    inputEl.classList.toggle('input-taken', check.status === 'taken');
+  }
+  if (statusEl) {
+    statusEl.className = 'name-status-hint ' + (
+      check.status === 'owned_by_me' ? 'owned'
+        : (check.available ? 'available' : (check.status === 'taken' ? 'taken' : ''))
+    );
+    statusEl.textContent = check.message;
+  }
+  if (startBtn) {
+    startBtn.classList.toggle('btn-blocked', !check.available);
+  }
+
+  if (check.available) {
+    await refreshContinueButtonForHero(clean);
+  } else {
+    activeCandidateSave = null;
+    if (contBtn) contBtn.style.display = 'none';
+  }
+
+  return check;
+}
+
 async function refreshContinueButtonForHero(heroName) {
   const btn = document.getElementById('continueGameBtn');
   const lbl = document.getElementById('continueGameLabel');
   if (!btn || !lbl) return;
 
-  const clean = (heroName || 'Hero').trim() || 'Hero';
-  // Immediate check from local storage
+  const clean = (heroName || '').trim();
+  if (clean.length < 2) {
+    activeCandidateSave = null;
+    btn.style.display = 'none';
+    return;
+  }
+
+  // Only show Continue if this browser actually has a local save or stored session for this Hero Name
+  const hasOwnedSession = Boolean(getStoredHeroUserId(clean));
   let saved = getLocalSavedRun(clean);
   if (saved && saved.wave >= 1) {
     activeCandidateSave = saved;
@@ -587,9 +652,10 @@ async function refreshContinueButtonForHero(heroName) {
     btn.style.display = 'none';
   }
 
-  // Background check from Unity Cloud Save (enables continuing across refreshes / devices!)
+  if (!hasOwnedSession) return;
+
   const cloudSaved = await syncCloudSavedRun(clean);
-  const currentInput = (document.getElementById('playerNameInput')?.value || 'Hero').trim() || 'Hero';
+  const currentInput = (document.getElementById('playerNameInput')?.value || '').trim();
   if (currentInput.toLowerCase() !== clean.toLowerCase()) return;
 
   if (cloudSaved && cloudSaved.wave >= 1) {
@@ -627,7 +693,9 @@ function renderLeaderboards() {
       <tbody>
     `;
 
-    const myNameLower = (state.playerName || '').trim().toLowerCase();
+    const myActiveName = (state.playerName || document.getElementById('playerNameInput')?.value || '').trim();
+    const myUserId = getStoredHeroUserId(myActiveName);
+    const myNameLower = myActiveName.toLowerCase();
 
     data.forEach((entry, index) => {
       const rank = index + 1;
@@ -645,7 +713,9 @@ function renderLeaderboards() {
       let suffix = category === 'waves' ? (entry.score === 1 ? ' wave' : ' waves')
         : (category === 'kills' ? (entry.score === 1 ? ' kill' : ' kills') : ' math');
 
-      const isMe = myNameLower && entry.name.trim().toLowerCase() === myNameLower;
+      const isMe = entry.playerId
+        ? Boolean(myUserId && entry.playerId === myUserId)
+        : Boolean(myNameLower && entry.name.trim().toLowerCase() === myNameLower);
       const rowStyle = isMe ? ' style="background: rgba(0, 242, 254, 0.12);"' : '';
 
       html += `
@@ -839,17 +909,17 @@ function initEngine() {
   const container = document.getElementById('gameCanvas');
   setupLeaderboardTabs();
 
-  // Restore last Hero Name & kick off live global leaderboard + saved-run check
+  // Restore last Hero Name (if owned on this device) & kick off live global leaderboard check
   const playerNameInput = document.getElementById('playerNameInput');
   const savedHero = getLastHeroName();
-  if (playerNameInput && savedHero && savedHero !== 'Hero' && !playerNameInput.value.trim()) {
+  if (playerNameInput && savedHero) {
     playerNameInput.value = savedHero;
   }
-  state.playerName = (playerNameInput?.value || savedHero || 'Hero').trim() || 'Hero';
+  state.playerName = (playerNameInput?.value || savedHero || '').trim();
 
   renderLeaderboards();
   refreshGlobalLeaderboardData();
-  refreshContinueButtonForHero(state.playerName);
+  validateHeroNameUI(state.playerName, false);
 
   // Auto-refresh Global Hall of Fame every 30s while on Main Menu or Game Over screen
   setInterval(() => {
@@ -3917,19 +3987,17 @@ function triggerGameOver() {
   updateCursorState();
 }
 
-// Hero Name live input sync + Continue button lookup
+// Hero Name live input sync + unique-name check + Continue button lookup
 const heroNameInputEl = document.getElementById('playerNameInput');
 let heroInputDebounce = null;
 if (heroNameInputEl) {
   const onHeroInputChanged = () => {
-    const clean = heroNameInputEl.value.trim() || 'Hero';
-    state.playerName = clean;
-    setLastHeroName(clean);
+    const clean = heroNameInputEl.value.trim();
     renderLeaderboards();
     if (heroInputDebounce) clearTimeout(heroInputDebounce);
     heroInputDebounce = setTimeout(() => {
-      refreshContinueButtonForHero(clean);
-    }, 300);
+      validateHeroNameUI(clean, false);
+    }, 250);
   };
   heroNameInputEl.addEventListener('input', onHeroInputChanged);
   heroNameInputEl.addEventListener('change', onHeroInputChanged);
@@ -3942,7 +4010,16 @@ if (continueGameBtn) {
     if (audioCtx.state === 'suspended') {
       audioCtx.resume();
     }
-    const inputName = document.getElementById('playerNameInput')?.value.trim() || getLastHeroName() || 'Hero';
+    const inputEl = document.getElementById('playerNameInput');
+    const inputName = (inputEl?.value || getLastHeroName() || '').trim();
+    const check = await validateHeroNameUI(inputName, true);
+    if (!check.available) {
+      playSound('fail');
+      if (inputEl) inputEl.focus();
+      showNotification(check.message || 'Choose a unique Hero Name first!');
+      return;
+    }
+
     state.playerName = inputName;
     setLastHeroName(inputName);
 
@@ -3976,23 +4053,56 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 
-// Start screen triggering (NEW MISSION)
-document.getElementById('startGameBtn').addEventListener('click', () => {
-  // Initialize context
+// Start screen triggering (NEW MISSION — enforces globally unique Hero Name!)
+let isClaimingHeroName = false;
+document.getElementById('startGameBtn').addEventListener('click', async () => {
+  if (isClaimingHeroName) return;
+
   if (audioCtx.state === 'suspended') {
     audioCtx.resume();
   }
-  
-  // Retrieve player/hero name from start screen input
-  const inputName = document.getElementById('playerNameInput').value.trim() || 'Hero';
+
+  const inputEl = document.getElementById('playerNameInput');
+  const inputName = (inputEl?.value || '').trim();
+
+  if (inputName.length < 2) {
+    playSound('fail');
+    if (inputEl) {
+      inputEl.classList.add('input-taken');
+      inputEl.focus();
+    }
+    showNotification('Please enter a unique Hero Name (2–16 characters)!');
+    return;
+  }
+
+  isClaimingHeroName = true;
+  const startBtn = document.getElementById('startGameBtn');
+  const startBtnSpan = startBtn?.querySelector('span');
+  const origBtnLabel = startBtnSpan ? startBtnSpan.textContent : 'NEW MISSION';
+  if (startBtnSpan) startBtnSpan.textContent = 'VERIFYING NAME...';
+
+  const claim = await claimHeroName(inputName);
+  if (startBtnSpan) startBtnSpan.textContent = origBtnLabel;
+  isClaimingHeroName = false;
+
+  if (!claim.available) {
+    playSound('fail');
+    await validateHeroNameUI(inputName, false);
+    if (inputEl) {
+      inputEl.focus();
+      inputEl.select();
+    }
+    showNotification(claim.message || `"${inputName}" is already taken! Pick a different Hero Name.`);
+    return;
+  }
+
   state.playerName = inputName;
-  setLastHeroName(inputName);
   clearPlayerRunProgress(inputName);
-  
+
   state.started = true;
   startScreen.classList.remove('active');
   hud.style.opacity = '1';
-  
+
   resetEngine();
   updateStartWaveButton();
   autoSaveCurrentRun(false);
@@ -4054,7 +4164,7 @@ const returnToMenuHandler = () => {
   state.started = false;
   hud.style.opacity = '0';
   startScreen.classList.add('active');
-  refreshContinueButtonForHero(activeHero);
+  validateHeroNameUI(activeHero, false);
   refreshGlobalLeaderboardData();
   updateCursorState();
 };

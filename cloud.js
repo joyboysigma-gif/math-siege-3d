@@ -26,6 +26,14 @@ const LAST_HERO_STORAGE_KEY = 'mathSiege_lastHeroName';
 // Active in-memory token cache keyed by normalized hero profile key
 const memoryAuthCache = new Map();
 
+// Global roster cache: canonicalNameKey -> Set<playerId>
+let globalRosterMap = new Map();
+let globalRosterFetchedAt = 0;
+
+function canonicalHeroKey(heroName) {
+  return (heroName || '').trim().toLowerCase().replace(/[\s_]+/g, ' ');
+}
+
 function normalizeProfileKey(heroName) {
   const clean = (heroName || 'Hero').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '_');
   return clean || 'hero';
@@ -59,11 +67,18 @@ function writeStoredSessions(map) {
   }
 }
 
+export function getStoredHeroUserId(heroName) {
+  if (!heroName || !heroName.trim()) return null;
+  const sessions = readStoredSessions();
+  const saved = sessions[normalizeProfileKey(heroName)];
+  return (saved && saved.userId) ? saved.userId : null;
+}
+
 export function getLastHeroName() {
   try {
-    return localStorage.getItem(LAST_HERO_STORAGE_KEY) || 'Hero';
+    return localStorage.getItem(LAST_HERO_STORAGE_KEY) || '';
   } catch {
-    return 'Hero';
+    return '';
   }
 }
 
@@ -227,7 +242,27 @@ function parseEntryMetadata(rawMeta) {
 // Detect Unity's default auto-generated 3-word random names (e.g. "ColdGrizzledRadish#56953")
 const AUTO_NAME_REGEX = /^[A-Z][a-z]+[A-Z][a-z]+[A-Z][a-z]+#\d{4,6}$/;
 
-async function fetchSingleBoard(idToken, category, limit = 15) {
+async function ensureReadOnlyViewerSession() {
+  // Dedicated read-only session so browsing leaderboards or typing candidate names
+  // never creates stray player identities for unowned Hero Names.
+  return ensureCloudSession('__viewer_readonly__');
+}
+
+function recordRosterEntries(entries) {
+  for (const item of entries) {
+    if (!item || !item.rawDisplayName) continue;
+    const key = canonicalHeroKey(item.rawDisplayName);
+    if (!key) continue;
+    if (!globalRosterMap.has(key)) {
+      globalRosterMap.set(key, new Set());
+    }
+    if (item.playerId) {
+      globalRosterMap.get(key).add(item.playerId);
+    }
+  }
+}
+
+async function fetchSingleBoard(idToken, category, limit = 100) {
   const boardId = BOARD_IDS[category];
   const url = `${LB_BASE}/${boardId}/scores?limit=${limit}&includeMetadata=true`;
   const resp = await fetch(url, {
@@ -250,16 +285,19 @@ async function fetchSingleBoard(idToken, category, limit = 15) {
     return {
       playerId: item.playerId,
       name: displayName || 'Hero',
+      rawDisplayName: isAutoUnnamed ? '' : (displayName || ''),
       score: Math.round(Number(item.score) || 0),
       date: (meta && meta.date) ? String(meta.date) : '',
       isNamedHero: !isAutoUnnamed
     };
   });
 
-  // Hide 0-score unplayed rows & prioritize real named players if present
-  const nonZero = parsed.filter(e => e.score > 0 || e.isNamedHero);
+  // Register ALL named players (including score=0 reserved names) into the uniqueness roster
+  recordRosterEntries(parsed);
+
+  // Only show positive scores (> 0) on the visible Hall of Fame top 10 scoreboard
+  const nonZero = parsed.filter(e => e.score > 0);
   const namedOnly = nonZero.filter(e => e.isNamedHero);
-  // Show real named players first; if fewer than 5 named players exist yet, include non-zero legacy scores too
   const combined = namedOnly.length >= 3
     ? namedOnly
     : [...namedOnly, ...nonZero.filter(e => !e.isNamedHero)];
@@ -268,19 +306,137 @@ async function fetchSingleBoard(idToken, category, limit = 15) {
   return combined.slice(0, 10);
 }
 
-export async function fetchGlobalLeaderboards(activeHeroName = 'Hero') {
+export async function fetchGlobalLeaderboards() {
   try {
-    const session = await ensureCloudSession(activeHeroName);
+    const session = await ensureReadOnlyViewerSession();
+    const freshRoster = new Map();
+    globalRosterMap = freshRoster;
     const [waves, kills, math] = await Promise.all([
-      fetchSingleBoard(session.idToken, 'waves', 20),
-      fetchSingleBoard(session.idToken, 'kills', 20),
-      fetchSingleBoard(session.idToken, 'math', 20)
+      fetchSingleBoard(session.idToken, 'waves', 100),
+      fetchSingleBoard(session.idToken, 'kills', 100),
+      fetchSingleBoard(session.idToken, 'math', 100)
     ]);
+    globalRosterFetchedAt = Date.now();
     return { online: true, waves, kills, math };
   } catch (err) {
     console.warn('[CloudLeaderboard] Offline fallback active:', err.message);
     const local = readLocalLeaderboards();
     return { online: false, waves: local.waves || [], kills: local.kills || [], math: local.math || [] };
+  }
+}
+
+/**
+ * Checks whether a Hero Name is globally unique (or already owned by THIS browser's player session).
+ */
+export async function checkHeroNameAvailability(heroName, { forceRefresh = false } = {}) {
+  const clean = (heroName || '').trim();
+  if (clean.length < 2) {
+    return {
+      available: false,
+      ownedByMe: false,
+      status: 'too_short',
+      cleanName: clean,
+      message: 'Enter a unique Hero Name (2–16 characters)'
+    };
+  }
+  if (clean.toLowerCase() === '__viewer_readonly__') {
+    return {
+      available: false,
+      ownedByMe: false,
+      status: 'taken',
+      cleanName: clean,
+      message: 'Reserved system name — choose another Hero Name!'
+    };
+  }
+
+  if (forceRefresh || (Date.now() - globalRosterFetchedAt > 8000)) {
+    await fetchGlobalLeaderboards();
+  }
+
+  const key = canonicalHeroKey(clean);
+  const myUserId = getStoredHeroUserId(clean);
+  const owners = globalRosterMap.get(key);
+
+  if (owners && owners.size > 0) {
+    if (myUserId && owners.has(myUserId)) {
+      return {
+        available: true,
+        ownedByMe: true,
+        status: 'owned_by_me',
+        cleanName: clean,
+        message: `★ Welcome back, ${clean}!`
+      };
+    }
+    return {
+      available: false,
+      ownedByMe: false,
+      status: 'taken',
+      cleanName: clean,
+      message: `✗ "${clean}" is already taken — choose a different Hero Name!`
+    };
+  }
+
+  // Offline local leaderboard fallback check
+  const local = readLocalLeaderboards();
+  const localTaken = [...(local.waves || []), ...(local.kills || []), ...(local.math || [])]
+    .some(e => canonicalHeroKey(e.name) === key);
+  if (localTaken && !myUserId && !getLocalSavedRun(clean)) {
+    return {
+      available: false,
+      ownedByMe: false,
+      status: 'taken',
+      cleanName: clean,
+      message: `✗ "${clean}" is already taken — choose a different Hero Name!`
+    };
+  }
+
+  return {
+    available: true,
+    ownedByMe: false,
+    status: 'available',
+    cleanName: clean,
+    message: `✓ "${clean}" is available!`
+  };
+}
+
+/**
+ * Verifies uniqueness right at game start and reserves the Hero Name globally under this player's userId.
+ */
+export async function claimHeroName(heroName) {
+  const check = await checkHeroNameAvailability(heroName, { forceRefresh: true });
+  if (!check.available) {
+    return check;
+  }
+
+  const cleanName = check.cleanName;
+  setLastHeroName(cleanName);
+
+  try {
+    const session = await ensureCloudSession(cleanName);
+    const key = canonicalHeroKey(cleanName);
+    if (!globalRosterMap.has(key)) globalRosterMap.set(key, new Set());
+    globalRosterMap.get(key).add(session.userId);
+
+    // Reserve the name immediately on UGS waves_score (score 0) if brand new so nobody else can take it mid-wave
+    if (!check.ownedByMe) {
+      const dateStr = new Date().toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+      await fetch(`${LB_BASE}/${BOARD_IDS.waves}/scores`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${session.idToken}`,
+          'UnityEnvironment': UGS_ENV
+        },
+        body: JSON.stringify({
+          score: 0,
+          metadata: { heroName: cleanName, date: dateStr, claimed: true }
+        })
+      });
+    }
+    return { ...check, ownedByMe: true, userId: session.userId };
+  } catch {
+    // Offline fallback still allows starting locally if not locally taken
+    return { ...check, ownedByMe: true };
   }
 }
 
@@ -380,8 +536,14 @@ export async function savePlayerRunProgress(heroName, runSnapshot) {
 }
 
 export async function syncCloudSavedRun(heroName) {
-  const cleanName = (heroName || 'Hero').trim() || 'Hero';
+  const cleanName = (heroName || '').trim();
+  if (!cleanName) return null;
   const localSave = getLocalSavedRun(cleanName);
+
+  // Only query Cloud Save if this browser actually owns a stored session for this Hero Name
+  if (!getStoredHeroUserId(cleanName)) {
+    return localSave;
+  }
 
   try {
     const session = await ensureCloudSession(cleanName);

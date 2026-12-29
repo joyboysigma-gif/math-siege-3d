@@ -1287,6 +1287,41 @@ body.game-active, body.game-active canvas {
   background: rgba(15, 10, 36, 0.85);
 }
 
+.name-input-field.input-available {
+  border-color: rgba(57, 255, 20, 0.85);
+  box-shadow: 0 0 12px rgba(57, 255, 20, 0.35), inset 0 0 10px rgba(0, 0, 0, 0.6);
+}
+
+.name-input-field.input-taken {
+  border-color: #ff2e63;
+  box-shadow: 0 0 14px rgba(255, 46, 99, 0.55), inset 0 0 10px rgba(0, 0, 0, 0.6);
+}
+
+.name-status-hint {
+  margin-top: 7px;
+  min-height: 18px;
+  font-size: 0.76rem;
+  font-weight: 600;
+  text-align: center;
+  color: rgba(255, 255, 255, 0.68);
+  transition: color 0.2s ease;
+}
+.name-status-hint.available {
+  color: var(--green);
+}
+.name-status-hint.owned {
+  color: var(--cyan);
+}
+.name-status-hint.taken {
+  color: #ff4d79;
+}
+
+.btn.btn-blocked {
+  opacity: 0.55;
+  filter: grayscale(0.35);
+  cursor: not-allowed;
+}
+
 /* --- LEADERBOARD HALL OF FAME STYLING --- */
 .screen-layout {
   display: flex;
